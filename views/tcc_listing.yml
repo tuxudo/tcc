@@ -1,4 +1,4 @@
-i18n_title: tcc.report
+i18n_title: tcc.tcc
 not_null_column: dbpath
 js_link: module/tcc/js/tcc
 table:
@@ -10,8 +10,9 @@ table:
     i18n_header: serial
   - {i18n_header: tcc.client, column: tcc.client}
   - {i18n_header: tcc.service, column: tcc.service, formatter: formatTCC_service}
-  - {i18n_header: tcc.allowed, column: tcc.allowed, formatter: formatTCCYesNo}
+  - {i18n_header: tcc.auth_value, column: tcc.auth_value, formatter: formatTCC_auth_value}
   - {i18n_header: tcc.last_modified, column: tcc.last_modified, formatter: timestampToMoment}
+  - {i18n_header: tcc.auth_reason, column: tcc.auth_reason, formatter: formatTCC_auth_reason}
   - {i18n_header: tcc.prompt_count, column: tcc.prompt_count}
   - {i18n_header: tcc.indirect_object_identifier, column: tcc.indirect_object_identifier}
   - {i18n_header: tcc.dbpath, column: tcc.dbpath}

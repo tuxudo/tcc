@@ -2,6 +2,7 @@ type: scrollbox
 widget_id: tcc-address-book-widget
 api_url: /module/tcc/get_scroll_widget/kTCCServiceAddressBook
 i18n_title: tcc.AddressBook
+i18n_tooltip: tcc.tooltips.granted
 icon: fa-address-book
 listing_link: /show/listing/tcc/tcc
 search_key: client

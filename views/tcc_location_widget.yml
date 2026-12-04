@@ -2,6 +2,7 @@ type: scrollbox
 widget_id: tcc-location-widget
 api_url: /module/tcc/get_scroll_widget/kTCCServiceLiverpool
 i18n_title: tcc.Location
+i18n_tooltip: tcc.tooltips.granted
 icon: fa-location-arrow
 listing_link: /show/listing/tcc/tcc
 search_key: client

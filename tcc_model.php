@@ -13,8 +13,10 @@ class Tcc_model extends \Model
         $this->rs['service'] = null;
         $this->rs['client'] = null;
         $this->rs['client_type'] = null;
+        $this->rs['auth_value'] = null;
         $this->rs['allowed'] = null;
         $this->rs['prompt_count'] = null;
+        $this->rs['auth_reason'] = null;
         $this->rs['indirect_object_identifier'] = null;
         $this->rs['last_modified'] = null;
     }
@@ -43,17 +45,15 @@ class Tcc_model extends \Model
             $plist = $parser->toArray();
             
             foreach ($plist as $entry){
-                foreach (array('dbpath', 'service', 'client', 'client_type', 'allowed', 'prompt_count', 'indirect_object_identifier', 'last_modified') as $item) {
-                    
-                    // Only process if there is a client entry
-                    if(!$entry['client']){
-                        continue;
-                    }
-                    
-                    // If key does not exist in $entry, null it
-                    if (( ! array_key_exists($item, $entry) || $entry[$item] == '') && $entry[$item] !== 0) {
+                // Skip malformed entries before any field assignment / save
+                if (empty($entry['client'])) {
+                    continue;
+                }
+
+                foreach (array('dbpath', 'service', 'client', 'client_type', 'auth_value', 'allowed', 'prompt_count', 'auth_reason', 'indirect_object_identifier', 'last_modified') as $item) {
+                    // Missing / empty → null; keep 0 (auth_value / allowed etc.)
+                    if (! array_key_exists($item, $entry) || $entry[$item] === '' || $entry[$item] === null) {
                         $this->$item = null;
-                    // Set the db fields to be the same as those in the TCC database
                     } else {
                         $this->$item = $entry[$item];
                     }

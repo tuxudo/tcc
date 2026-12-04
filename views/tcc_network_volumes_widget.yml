@@ -2,6 +2,7 @@ type: scrollbox
 widget_id: tcc-network-volumes-widget
 api_url: /module/tcc/get_scroll_widget/kTCCServiceSystemPolicyNetworkVolumes
 i18n_title: tcc.NetworkVolumes
+i18n_tooltip: tcc.tooltips.granted
 icon: fa-folder-open-o
 listing_link: /show/listing/tcc/tcc
 search_key: client

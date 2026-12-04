@@ -6,9 +6,23 @@ import os
 import subprocess
 import sys
 import plistlib
-import glob
 import sqlite3
 import platform
+from urllib.request import pathname2url
+
+# MDM auth_reason value used by TCC.db (Big Sur+)
+AUTH_REASON_MDM_POLICY = 6
+
+# Apple auth_value: 0=denied, 1=unknown, 2=allowed, 3=limited
+# Module extension: 4 = MDM AllowStandardUserToSetSystemService (policy mode, not grant/deny)
+AUTH_VALUE_DENIED = 0
+AUTH_VALUE_UNKNOWN = 1
+AUTH_VALUE_ALLOWED = 2
+AUTH_VALUE_LIMITED = 3
+AUTH_VALUE_USER_MAY_APPROVE = 4
+
+MDM_OVERRIDES_PATH = "/Library/Application Support/com.apple.TCC/MDMOverrides.plist"
+
 
 def get_dbs():
            
@@ -33,14 +47,122 @@ def get_dbs():
 
     return user_paths[:-1]
 
+
+def _allowed_from_auth_value(auth_value):
+    """Derived yes/no for widgets: only full/limited grants count as allowed."""
+    if auth_value is None:
+        return None
+    if auth_value in (AUTH_VALUE_ALLOWED, AUTH_VALUE_LIMITED):
+        return 1
+    if auth_value == AUTH_VALUE_USER_MAY_APPROVE:
+        return None
+    return 0
+
+
+def _auth_value_from_mdm_payload(payload):
+    """Map MDMOverrides Allowed/Authorization to auth_value."""
+    if 'Allowed' in payload:
+        return AUTH_VALUE_ALLOWED if payload.get('Allowed') else AUTH_VALUE_DENIED
+
+    authorization = payload.get('Authorization')
+    if authorization == 'Allow':
+        return AUTH_VALUE_ALLOWED
+    if authorization == 'Deny':
+        return AUTH_VALUE_DENIED
+    if authorization == 'AllowStandardUserToSetSystemService':
+        return AUTH_VALUE_USER_MAY_APPROVE
+    return None
+
+
+def _client_type_from_identifier_type(identifier_type, client):
+    if identifier_type == 'path' or (isinstance(client, str) and client.startswith('/')):
+        return 1
+    return 0
+
+
+def process_mdm_overrides():
+    """Read managed PPPC grants from MDMOverrides.plist."""
+    output = []
+
+    if not os.path.isfile(MDM_OVERRIDES_PATH):
+        return output
+
+    try:
+        with open(MDM_OVERRIDES_PATH, 'rb') as fp:
+            overrides = plistlib.load(fp)
+    except Exception:
+        return output
+
+    if not isinstance(overrides, dict):
+        return output
+
+    for client, services in overrides.items():
+        if not isinstance(services, dict):
+            continue
+
+        for service, payload in services.items():
+            if service == "kTCCServiceUbiquity" or service == "kTCCServiceWillow":
+                continue
+            if not isinstance(payload, dict):
+                continue
+
+            nested = []
+            for key, value in payload.items():
+                if isinstance(value, dict) and (
+                    'Allowed' in value
+                    or 'Authorization' in value
+                    or 'AEReceiverIdentifier' in value
+                ):
+                    nested.append((key, value))
+
+            if nested:
+                entries = nested
+            elif 'Allowed' in payload or 'Authorization' in payload:
+                entries = [(None, payload)]
+            else:
+                continue
+
+            for receiver_key, entry_payload in entries:
+                identifier = entry_payload.get('Identifier') or client
+                identifier_type = entry_payload.get('IdentifierType', '')
+                indirect = entry_payload.get('AEReceiverIdentifier') or ''
+                if not indirect and receiver_key:
+                    indirect = receiver_key
+
+                auth_value = _auth_value_from_mdm_payload(entry_payload)
+                result = {
+                    'dbpath': 'MDM',
+                    'service': service,
+                    'client': identifier,
+                    'client_type': _client_type_from_identifier_type(identifier_type, identifier),
+                    'auth_value': auth_value,
+                    'allowed': _allowed_from_auth_value(auth_value),
+                    'prompt_count': None,
+                    'auth_reason': AUTH_REASON_MDM_POLICY,
+                    'indirect_object_identifier': indirect if indirect != 'UNUSED' else '',
+                    'last_modified': None,
+                }
+                output.append(result)
+
+    return output
+
+
 def process_dbs(dbs):
 
     output = []
 
     for db in dbs.split('\n'):
-        tcc = ReadTCC(tcc_db_path=db)
+        if not db:
+            continue
 
-        for entry in tcc.read_db():
+        try:
+            tcc = ReadTCC(tcc_db_path=db)
+            entries = tcc.read_db()
+        except Exception as err:
+            print('Error reading {}: {}'.format(db, err), file=sys.stderr)
+            continue
+
+        for entry in entries:
             result = {}
 
             result['dbpath'] = db.replace("Library/Application Support/com.apple.TCC/TCC.db", "")
@@ -52,11 +174,22 @@ def process_dbs(dbs):
             result['service'] = entry[0]
             result['client'] = entry[1]
             result['client_type'] = entry[2]
-            if entry[3] >= 2:
-                result['allowed'] = 1
+
+            # Big Sur+: entry[3] is auth_value (0-3). Older: allowed boolean 0/1 → map to 0/2.
+            if entry[7]:
+                auth_value = entry[3]
             else:
-                result['allowed'] = entry[3]
-            result['prompt_count'] = entry[4]
+                auth_value = AUTH_VALUE_ALLOWED if entry[3] else AUTH_VALUE_DENIED
+            result['auth_value'] = auth_value
+            result['allowed'] = _allowed_from_auth_value(auth_value)
+
+            # Big Sur+ returns auth_reason in place of prompt_count
+            if entry[7]:
+                result['auth_reason'] = entry[4]
+                result['prompt_count'] = None
+            else:
+                result['prompt_count'] = entry[4]
+                result['auth_reason'] = None
 
             # Process other columns for newer OS versions Mojave (Darwin 18)
             if getDarwinVersion() >= 18:
@@ -75,7 +208,6 @@ def getDarwinVersion():
     # Catalina -> 10.15.7 -> 19.6.0 -> 19
     darwin_version_tuple = platform.release().split('.')
     return int(darwin_version_tuple[0]) 
-
 
 class Sqlite_db():
     '''
@@ -100,11 +232,13 @@ class Sqlite_db():
             self.connection.execute("")
         except Exception:
             try:
-                self.connection = sqlite3.connect(db)
+                # Read-only — avoids journal create failures on SIP-protected TCC.db
+                uri = 'file:{}?mode=ro'.format(pathname2url(os.path.abspath(db)))
+                self.connection = sqlite3.connect(uri, uri=True)
                 self.c = self.connection.cursor()
-            except:
-                print("Error: Unable to access TCC database! Does the MunkiReport have permission?")
-                sys.exit(1)
+            except sqlite3.Error as err:
+                print("Error: Unable to access TCC database {}: {} — Does MunkiReport have permission?".format(db, err), file=sys.stderr)
+                raise
 
     def disconnect(self, db):
         try:
@@ -121,16 +255,9 @@ class Sqlite_db():
             pass
 
     def query(self, query_string, fetch=False):
-        try:
-            self.c.execute(query_string)
-            if not fetch:
-                self.c.execute(query_string)
-            else:
-                self.c.execute(query_string)
-                return self.c.fetchall()
-        except Exception:
-            raise
-
+        self.c.execute(query_string)
+        if fetch:
+            return self.c.fetchall()
 
 class ReadTCC():
     def __init__(self, tcc_db_path):
@@ -141,25 +268,33 @@ class ReadTCC():
 
     def read_db(self):
         if self.tcc_db.startswith('/Library') and os.getuid() != 0:
-            print(('You must be root to read {}'.format(self.tcc_db)))
-            sys.exit(1)
+            print('You must be root to read {}'.format(self.tcc_db), file=sys.stderr)
+            return []
+
+        self.sqlite.connect(self.tcc_db)
+
+        # Get list of database columns
+        columns = [i[1] for i in self.sqlite.query('PRAGMA table_info(access)', fetch=True)]
+
+        # Normalize rows to:
+        # (service, client, client_type, allowed_or_auth_value, prompt_or_auth_reason,
+        #  indirect_object_identifier, last_modified, is_big_sur_schema)
+        # Process other columns for newer OS versions Big Sur
+        if 'service' in columns and 'client' in columns and 'client_type' in columns and 'auth_value' in columns and 'auth_reason' in columns and 'indirect_object_identifier' in columns and 'last_modified' in columns:
+            rows = self.sqlite.query('SELECT service, client, client_type, auth_value, auth_reason, indirect_object_identifier, last_modified FROM access', fetch=True)
+            query = [tuple(list(row) + [True]) for row in rows]
+        # Process other columns for Mojave and Catalina
+        elif 'service' in columns and 'client' in columns and 'client_type' in columns and 'allowed' in columns and 'prompt_count' in columns and 'indirect_object_identifier' in columns and 'last_modified' in columns:
+            rows = self.sqlite.query('SELECT service, client, client_type, allowed, prompt_count, indirect_object_identifier, last_modified FROM access', fetch=True)
+            query = [tuple(list(row) + [False]) for row in rows]
         else:
-            self.sqlite.connect(self.tcc_db)
+            rows = self.sqlite.query('SELECT service, client, client_type, allowed, prompt_count FROM access', fetch=True)
+            query = []
+            for row in rows:
+                query.append((row[0], row[1], row[2], row[3], row[4], None, None, False))
 
-            # Get list of database columns
-            columns = [i[1] for i in self.sqlite.query('PRAGMA table_info(access)', fetch=True)]
-
-            # Process other columns for newer OS versions Big Sur
-            if 'service' in columns and 'client' in columns and 'client_type' in columns and 'auth_value' in columns and 'auth_reason' in columns and 'indirect_object_identifier' in columns and 'last_modified' in columns:
-                query = self.sqlite.query('SELECT service, client, client_type, auth_value, auth_reason, indirect_object_identifier, last_modified FROM access', fetch=True)
-            # Process other columns for Mojave and Catalina
-            elif 'service' in columns and 'client' in columns and 'client_type' in columns and 'allowed' in columns and 'prompt_count' in columns and 'indirect_object_identifier' in columns and 'last_modified' in columns:
-                query = self.sqlite.query('SELECT service, client, client_type, allowed, prompt_count, indirect_object_identifier, last_modified FROM access', fetch=True)
-            else:
-                query = self.sqlite.query('SELECT service, client, client_type, allowed, prompt_count FROM access', fetch=True)
-
-            self.sqlite.disconnect(self.tcc_db)
-            return query
+        self.sqlite.disconnect(self.tcc_db)
+        return query
 
 def main():
     """Main"""
@@ -173,14 +308,19 @@ def main():
     dbs = get_dbs()
     result = process_dbs(dbs)
 
+    # Append managed PPPC grants from MDMOverrides.plist
+    result.extend(process_mdm_overrides())
+
+    # Drop None values — plistlib cannot serialize them
+    result = [{k: v for k, v in entry.items() if v is not None} for entry in result]
+
     # Write TCC info results to cache
+
     cachedir = '%s/cache' % os.path.dirname(os.path.realpath(__file__))
+    os.makedirs(cachedir, exist_ok=True)
     output_plist = os.path.join(cachedir, 'tcc.plist')
-    try:
-        plistlib.writePlist(result, output_plist)
-    except:
-        with open(output_plist, 'wb') as fp:
-            plistlib.dump(result, fp, fmt=plistlib.FMT_XML)
+    with open(output_plist, 'wb') as fp:
+        plistlib.dump(result, fp, fmt=plistlib.FMT_XML)
     #print plistlib.writePlistToString(result)
 
 if __name__ == "__main__":

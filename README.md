@@ -15,11 +15,15 @@ You can also use Jamf's Extension Attributes to generate the TCC cache file usin
 Table Schema
 ----
 
-* dbpath - VARCHAR(255) - Path of TCC.db entry is from
+* dbpath - VARCHAR(255) - Path of TCC.db entry is from (`/` system, `/Users/.../` user, or `MDM` for managed PPPC)
 * service - VARCHAR(255) - Service name
 * client - VARCHAR(255) - Bundle ID of client
-* client_type - integer - Client type
-* allowed - boolean - If access is allowed
-* prompt_count - INT(11) - Count of times prompted for access
+* client_type - integer - Client type (`0` bundle ID, `1` path)
+* auth_value - integer - Access decision: `0` denied, `1` unknown, `2` allowed, `3` limited (Apple TCC.db). Module extension: `4` = MDM `AllowStandardUserToSetSystemService` (user may approve; not a grant or deny)
+* allowed - boolean - Derived grant flag for widgets (`1` when `auth_value` is 2 or 3; null for auth_value 4)
+* prompt_count - INT(11) - Count of times prompted for access (pre-Big Sur TCC.db only)
+* auth_reason - INT(11) - How access was set (Big Sur+ / MDM). `6` = MDM Policy
 * indirect_object_identifier - VARCHAR(255) - Paired client ID
 * last_modified - big int - Timestamp of last modification of entry
+
+Managed (MDM PPPC) grants are read from `/Library/Application Support/com.apple.TCC/MDMOverrides.plist` in addition to the system and user `TCC.db` files.
